@@ -65,18 +65,6 @@ def _call_indices(base: int, who: int, call: int) -> list[int]:
     return [base + CALL_OFFSET["who"] + who, base + CALL_OFFSET["word"] + call - game.WORD_ACTIONS.start]
 
 
-def _winning_index(trick: tuple[int, ...], trump: game.Trumps) -> int:
-    # position of the winning card in a completed trick; same rule as TarneebRound._trick_winner
-    cards_played = [game.action_to_card(card) for card in trick]
-    lead_suit = cards_played[0].suit
-
-    def strength(i: int) -> tuple[bool, bool, int]:
-        card = cards_played[i]
-        return card.suit == trump, card.suit == lead_suit, card.rank
-
-    return max(range(len(trick)), key=strength)
-
-
 def encode(obs: Observation) -> np.ndarray:
     v = np.zeros(ACTOR_ENCODING_SIZE, dtype=np.float32)
     ones = []                           # indices set to 1, written in one go at the end
@@ -109,7 +97,8 @@ def encode(obs: Observation) -> np.ndarray:
             ones.append(OFFSET["trick"] + rel(obs.trick_leader + i) * 52 + card)
         if obs.last_trick:
             # the current leader won the last trick, so the winning card tells who led it
-            last_leader = obs.trick_leader - _winning_index(obs.last_trick, obs.trump)
+            last_cards = [game.action_to_card(card) for card in obs.last_trick]
+            last_leader = obs.trick_leader - game.winning_index(last_cards, obs.trump)
             for i, card in enumerate(obs.last_trick):
                 ones.append(OFFSET["last_trick"] + rel(last_leader + i) * 52 + card)
 

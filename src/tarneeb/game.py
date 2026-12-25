@@ -1,4 +1,5 @@
 import random
+from collections.abc import Sequence
 from enum import IntEnum
 from typing import NamedTuple, Protocol
 
@@ -58,6 +59,17 @@ CARDS_BY_ACTION = _build_card_table()
 
 def action_to_card(action: int) -> cards.Card:
     return CARDS_BY_ACTION[action - CARD_ACTIONS.start]
+
+def winning_index(trick: Sequence[cards.Card], trump: Trumps | None) -> int:
+    # position of the card that wins the trick so far: any trump > lead suit > other suits;
+    # within the same group the higher rank wins. The engine, the encoding and the HeuristicAgent all use it
+    lead_suit = trick[0].suit
+
+    def strength(card: cards.Card) -> tuple[bool, bool, int]:
+        return card.suit == trump, card.suit == lead_suit, card.rank
+
+    strengths = [strength(card) for card in trick]
+    return strengths.index(max(strengths))
 
 def bid_action(count: int, trump: Trumps) -> int:
     return BID_ACTIONS[(count - MIN_BID) * len(Trumps) + trump]
@@ -294,14 +306,7 @@ class TarneebRound:
         return [card_action(card.rank, card.suit) for card in hand]
 
     def _trick_winner(self) -> int:
-        # any trump > lead suit > other suits; within the same group the higher rank wins
-        lead_suit = self.curr_trick[0].suit
-
-        def strength(card: cards.Card) -> tuple[bool, bool, int]:
-            return card.suit == self.trump, card.suit == lead_suit, card.rank
-
-        best = max(range(len(self.curr_trick)), key=lambda i: strength(self.curr_trick[i]))
-        return (self.trick_leader + best) % 4
+        return (self.trick_leader + winning_index(self.curr_trick, self.trump)) % 4
 
     def step(self, action: int) -> None:
         if action not in self.legal_actions():

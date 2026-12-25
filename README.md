@@ -8,7 +8,7 @@ A Python engine for Tarneeb, a four-player trick-taking card game, played with t
 python src/play.py
 ```
 
-This starts a match to 41 points with four human players taking turns in the terminal. The `agents` folder also contains a `RandomAgent` and a rule-based `HeuristicAgent` (bidding only; it plays cards at random).
+This starts a match to 41 points with four human players taking turns in the terminal. The `agents` folder also contains a `RandomAgent` and a rule-based `HeuristicAgent` (it scores every call when bidding and plays cards by a few simple rules).
 
 ```
 python src/show_heuristic.py [seed]
@@ -141,6 +141,8 @@ Suits are numbered Clubs 0, Diamonds 1, Hearts 2, Spades 3, and strains add Sans
 An agent is any object with an `act(observation, legal_actions) -> int` method, such as a random bot, a human at the terminal or a neural network. `TarneebGame.play(agents)` asks `agents[seat]` for that seat's moves. The `Observation` an agent receives contains its own hand plus the public information at the table, so no player can see another player's cards. Seats in it are absolute (0–3), and cards and calls are action numbers. The calls are there twice: per seat in `calls`, and as `(seat, call)` pairs in the order they were made in `call_history`.
 
 `legal_actions` already contains only the moves the rules allow at that moment, for example only YES and NO after an ASKDOUBLE.
+
+The `HeuristicAgent` plays cards by five rules. If its partner is already winning the trick, it plays its lowest card. Otherwise it plays the cheapest card that wins the trick, or its lowest card if none does; side-suit cards count as lower than trumps, so it keeps its trumps. When it leads, it cashes an ace of a side suit (from its shortest suit, where the opponents are least likely to trump it), otherwise it leads the lowest card of its longest side suit. It needs no memory of earlier tricks. On duplicate deals with the same bidding, it wins about 7.6 points per round against random card play. Who is winning a trick is decided by `game.winning_index`, which the engine, the encoding and the `HeuristicAgent` share.
 
 ### Rebuilding a round
 

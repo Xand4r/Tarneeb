@@ -1,10 +1,11 @@
 import math
 import random
+from collections import Counter
 
 from tarneeb import game, cards
 
 # card values for HeuristicAgent._tricks_per_trump
-JACK, QUEEN = 11, 12
+JACK, QUEEN, ACE = 11, 12, 14
 HIGH_CARD_VALUES = {14: 1.0, 13: 0.85, 12: 0.5}     # A, K, Q in side suits and in Sans
 LONG_SUIT = 5                   # from this many cards on, low cards win tricks too because the others run out
 LONG_TRUMP_VALUE = 0.7          # value per card from the 5th one on
@@ -91,7 +92,36 @@ class HeuristicAgent:
         return [weight / total for weight in weights]
 
     def playing(self, obs: game.Observation, legal_actions: list[int]) -> int:
-        return self.rng.choice(legal_actions)
+        # simple card play: win tricks as cheaply as possible and don't waste high cards
+        if not obs.curr_trick:
+            return self._lead(obs, legal_actions)
+        trick = [game.action_to_card(card) for card in obs.curr_trick]
+        partner = (obs.seat + 2) % 4
+        if (obs.trick_leader + game.winning_index(trick, obs.trump)) % 4 == partner:
+            return self._lowest(obs, legal_actions)         # the partner wins the trick already
+        # our card comes at position len(trick): it wins if winning_index points there
+        winners = [card for card in legal_actions
+                   if game.winning_index(trick + [game.action_to_card(card)], obs.trump) == len(trick)]
+        return self._lowest(obs, winners or legal_actions)  # the cheapest card that wins, else the cheapest one
+
+    def _lead(self, obs: game.Observation, legal_actions: list[int]) -> int:
+        suit_length = Counter(game.action_to_card(card).suit for card in obs.hand)
+        side_cards = [card for card in legal_actions if game.action_to_card(card).suit != obs.trump] or legal_actions
+        aces = [card for card in side_cards if game.action_to_card(card).rank == ACE]
+        if aces:
+            # an ace only loses to a trump; in our shortest suit the opponents are the least likely to be void
+            return min(aces, key=lambda card: suit_length[game.action_to_card(card).suit])
+        longest = max(suit_length[game.action_to_card(card).suit] for card in side_cards)
+        return self._lowest(obs, [card for card in side_cards if suit_length[game.action_to_card(card).suit] == longest])
+
+    @staticmethod
+    def _lowest(obs: game.Observation, actions: list[int]) -> int:
+        # side-suit cards before trumps, lower ranks before higher ones
+        def cost(card: int) -> tuple[bool, int]:
+            card_ = game.action_to_card(card)
+            return card_.suit == obs.trump, card_.rank
+
+        return min(actions, key=cost)
 
     def call_scores(self, obs: game.Observation, legal_actions: list[int]) -> list[float]:
         # one score per legal action, in the same order
