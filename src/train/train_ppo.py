@@ -1,4 +1,3 @@
-import copy
 import dataclasses
 import random
 import time
@@ -11,6 +10,7 @@ from model.networks import TarneebPolicyNet, TarneebValueNet
 from train import ppo, rollout
 from train.evaluate import evaluation
 from train.pretrain_bidding import BATCH_SIZE, DATA_DIR, MODELS_DIR, VAL_CHUNKS, evaluate, pick_device, train_epoch
+from train.progress_plot import ProgressPlot
 
 # Run from src/: python -m train.train_ppo
 
@@ -107,6 +107,7 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
     torch.manual_seed(seed + state.iteration)
     rl_agent = RLAgent(policy)
     heuristic = HeuristicAgent(random.Random(rng.random()))
+    progress = ProgressPlot(run_name, run_dir / "progress.png")
 
     try:
         for iteration in range(state.iteration, iterations):
@@ -138,9 +139,7 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
             evaluated = iteration % eval_every == 0
             improved = False
             if evaluated:
-                # evaluation plays one decision at a time, which is faster on the CPU
-                cpu_policy = copy.deepcopy(policy).to("cpu")
-                stats["eval_mean"], stats["eval_se"] = evaluation(cpu_policy, num_deals=eval_deals,
+                stats["eval_mean"], stats["eval_se"] = evaluation(policy, num_deals=eval_deals,
                                                                   rl_calls=state.own_bidding)
                 improved = stats["eval_mean"] > state.best_score
                 if improved:
@@ -155,6 +154,9 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
                 bidding = "own" if state.own_bidding else "heuristic"
                 save_checkpoint(run_dir / f"best_{bidding}_bidding.pt", policy, config, critic, policy_opt,
                                 value_opt, state)
+            if evaluated:
+                progress.update(state.history)
+            progress.keep_responsive()
             if state.iteration % snapshot_every == 0:
                 save_checkpoint(run_dir / f"iter_{state.iteration:05d}.pt", policy, config, critic, policy_opt,
                                 value_opt, state)
@@ -162,7 +164,9 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
         print("stopped by hand")
     finally:
         save_checkpoint(run_dir / "latest.pt", policy, config, critic, policy_opt, value_opt, state)
+    progress.update(state.history)
+    progress.wait_until_closed()        # keeps the plot open after training until you close it
 
 
 if __name__ == "__main__":
-    main(run_name="ppo_run1", iterations=200, switch_at=50)
+    main(run_name="ppo_cardplay1", iterations=500, switch_at=None, snapshot_every=50)

@@ -111,8 +111,10 @@ def encode(obs: Observation) -> np.ndarray:
     return v
 
 
-def encode_critic(obs: Observation, hands: list[list[cards.Card]], played: list[list[int]]) -> np.ndarray:
+def encode_critic(obs: Observation, hands: list[list[cards.Card]], played: list[list[int]],
+                  obs_encoding: np.ndarray | None = None) -> np.ndarray:
     # hands and played as TarneebRound keeps them (round_.hands, round_.played): by absolute seat
+    # obs_encoding: encode(obs), if the caller has it already
     extra = np.zeros(CRITIC_EXTRA_SIZE, dtype=np.float32)
     ones = []
     for r in range(1, 4):               # relative seat: 1 = left, 2 = partner, 3 = right; own hand is in encode(obs)
@@ -121,7 +123,7 @@ def encode_critic(obs: Observation, hands: list[list[cards.Card]], played: list[
     for r in range(4):
         ones += [CRITIC_OFFSET["played"] + r * 52 + card for card in played[(obs.seat + r) % 4]]
     extra[ones] = 1
-    return np.concatenate([encode(obs), extra])
+    return np.concatenate([encode(obs) if obs_encoding is None else obs_encoding, extra])
 
 
 def describe(v: np.ndarray) -> str:

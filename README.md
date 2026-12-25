@@ -39,7 +39,7 @@ Requires Python 3.10+. `model/encoding.py` needs NumPy; the network and `pretrai
 | `src/agents/` | one file per agent: `human_agent.py`, `random_agent.py`, `heuristic_agent.py` (`HeuristicAgent` and its scoring values), `rl_agent.py` (`RLAgent`, the network as a player) |
 | `src/model/encoding.py` | Turns an `Observation` into a fixed-size vector for a neural network; `encode_critic()` adds the hidden hands and played cards for the value network; `describe()` shows an encoding in words |
 | `src/model/networks.py` | `TarneebPolicyNet` (calling and playing heads) and `TarneebValueNet` (critic) |
-| `src/train/` | `pretraining_data_generation.py` (bidding dataset from the `HeuristicAgent`), `pretrain_bidding.py` (behaviour cloning), `rollout.py` (self-play data), `ppo.py` (GAE and the PPO update), `evaluate.py` (duplicate deals against the `HeuristicAgent`), `train_ppo.py` (the training loop), `benchmark.py` (how fast a machine trains) |
+| `src/train/` | `pretraining_data_generation.py` (bidding dataset from the `HeuristicAgent`), `pretrain_bidding.py` (behaviour cloning), `rollout.py` (self-play data), `ppo.py` (GAE and the PPO update), `evaluate.py` (duplicate deals against the `HeuristicAgent`), `train_ppo.py` (the training loop), `progress_plot.py` (its live progress window, also saved as `models/<run_name>/progress.png`), `benchmark.py` (how fast a machine trains) |
 | `src/play.py` | Entry point: a match in the terminal |
 | `src/show_heuristic.py` | Shows how the `HeuristicAgent` bids one deal |
 | `docs/encoding.md` | Layout of the encoding and why it looks like this |

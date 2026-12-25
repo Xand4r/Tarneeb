@@ -148,7 +148,9 @@ def main(name: str | None = None) -> None:
         lstm_step = per_call(lambda: lstm(torch.zeros(1, 1, lstm.input_size)))
         cell_step = per_call(lambda: cell(torch.zeros(1, lstm.input_size), cell_state))
     print("measuring evaluation and head retraining ...")
-    eval_time = timed(lambda: evaluation(policy, num_deals=200))[1]
+    train_policy = copy.deepcopy(policy).to(pick_device())      # train_ppo evaluates on the training device
+    evaluation(train_policy, num_deals=200)                     # warm-up
+    eval_time = timed(lambda: evaluation(train_policy, num_deals=200))[1]
     has_data = any(DATA_DIR.glob("chunk_*.npz"))
     retrain = timed(lambda: retrain_calling_head(copy.deepcopy(policy), 12))[1] if has_data else None
     print("measuring parallel rollouts ...")
@@ -194,7 +196,7 @@ def main(name: str | None = None) -> None:
         f"| evaluation, 200 deals (every 10 iterations) | {eval_time:.2f} s | |",
         f"| calling-head retraining at the switch (once, on {pick_device().type}) | "
         + (f"{retrain:.1f} s" if retrain is not None else "no BC data found") + " | |",
-        f"| network forward pass, batch size 1 (the evaluation's main cost) | {1e6 * forward:.0f} µs per decision | |",
+        f"| network forward pass, batch size 1, on the CPU | {1e6 * forward:.0f} µs per decision | |",
         f"| of which one LSTM step: nn.LSTM / nn.LSTMCell (same result) | {1e6 * lstm_step:.0f} µs / {1e6 * cell_step:.0f} µs | |",
         "",
         f"## Parallel rollouts (heuristic bidding, {PARALLEL_ROUNDS} rounds per process)",
