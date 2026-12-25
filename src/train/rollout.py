@@ -1,0 +1,128 @@
+import random
+from typing import NamedTuple
+
+import numpy as np
+import torch
+
+from agents import HeuristicAgent, RLAgent
+from model.encoding import ACTOR_ENCODING_SIZE, CRITIC_ENCODING_SIZE, encode_critic
+from tarneeb import cards, game
+from tarneeb.game import Phase, TarneebRound
+from train.pretraining_data_generation import BLENDING
+
+
+class Decisions(NamedTuple):
+    # one seat's decisions of one phase in one round, in order
+    observations: np.ndarray    # (n, ACTOR_ENCODING_SIZE)
+    states: np.ndarray          # (n, CRITIC_ENCODING_SIZE)
+    legal_masks: np.ndarray     # (n, NUM_CALLS or NUM_CARDS)
+    actions: np.ndarray         # (n,) logit index: calls action - 52, plays the card action
+    log_probs: np.ndarray       # (n,)
+    anchor_probs: np.ndarray    # calls: (n, NUM_CALLS) the blended heuristic's distribution, the KL anchor; plays: (n, 0)
+
+
+class SeatRound(NamedTuple):
+    calls: Decisions        # 0 rows when bid_agent did the bidding
+    plays: Decisions        # 13 rows, 0 after a redeal
+    reward: float           # (own team - other team) / 13
+
+
+NO_ANCHOR = np.zeros(0, np.float32)     # plays have no anchor
+
+
+def _to_decisions(records: list[tuple], num_outputs: int, anchor_width: int) -> Decisions:
+    if not records:
+        return Decisions(np.zeros((0, ACTOR_ENCODING_SIZE), np.float32), np.zeros((0, CRITIC_ENCODING_SIZE), np.float32),
+                         np.zeros((0, num_outputs), bool), np.zeros(0, np.int64), np.zeros(0, np.float32),
+                         np.zeros((0, anchor_width), np.float32))
+    observations, states, legal_masks, actions, log_probs, anchor_probs = zip(*records)
+    return Decisions(np.stack(observations), np.stack(states), np.stack(legal_masks),
+                     np.array(actions, dtype=np.int64), np.array(log_probs, dtype=np.float32), np.stack(anchor_probs))
+
+
+def _heuristic_anchor(heuristic: HeuristicAgent, obs: game.Observation, legal_actions: list[int]) -> np.ndarray:
+    # the heuristic's call distribution, blended with the uniform one exactly like the BC targets
+    probs = np.array(heuristic.call_probs(heuristic.call_scores(obs, legal_actions)))
+    anchor = np.zeros(game.NUM_CALLS, np.float32)
+    anchor[np.array(legal_actions) - game.BID_ACTIONS.start] = (1 - BLENDING) * probs + BLENDING / len(probs)
+    return anchor
+
+
+def play_round(agent: RLAgent, rng: random.Random, bid_agent: game.Agent | None = None) -> list[SeatRound]:
+    # bid_agent bids instead of agent, unrecorded; returns [] if its bidding ended in a redeal
+    deck = cards.Deck()
+    deck.shuffle(rng)
+    round_ = TarneebRound(rng.randrange(4), deck.deal())
+    records = {Phase.BIDDING: [[] for _ in range(4)], Phase.PLAYING: [[] for _ in range(4)]}
+    heuristic = HeuristicAgent(rng)     # only for the anchor: computing its distribution draws no random numbers
+
+    while not round_.is_over():
+        seat = round_.current_player
+        phase = round_.game_phase
+        obs = round_.observation(seat)
+        legal_actions = round_.legal_actions()
+        if phase == Phase.BIDDING and bid_agent is not None:
+            action = bid_agent.act(obs, legal_actions)
+        else:
+            action, log_prob, obs_encoding, legal_mask = agent.sample(obs, legal_actions)
+            state_encoding = encode_critic(obs, round_.hands, round_.played)
+            if phase == Phase.BIDDING:
+                logit_index = action - game.BID_ACTIONS.start
+                anchor_probs = _heuristic_anchor(heuristic, obs, legal_actions)
+            else:
+                logit_index = action
+                anchor_probs = NO_ANCHOR
+            records[phase][seat].append((obs_encoding, state_encoding, legal_mask, logit_index, log_prob, anchor_probs))
+        round_.step(action)
+
+    if round_.highest_bid is None and bid_agent is not None:
+        return []
+    points = round_.result()
+    return [SeatRound(calls=_to_decisions(records[Phase.BIDDING][seat], game.NUM_CALLS, game.NUM_CALLS),
+                      plays=_to_decisions(records[Phase.PLAYING][seat], game.NUM_CARDS, 0),
+                      reward=(points[seat % 2] - points[1 - seat % 2]) / game.NUM_TRICKS)
+            for seat in range(4)]
+
+
+def collect_batch(agent: RLAgent, rng: random.Random, num_rounds: int,
+                  bid_agent: game.Agent | None = None) -> list[SeatRound]:
+    data_batch = []
+    played_rounds = 0
+    while played_rounds < num_rounds:
+        round_data = play_round(agent, rng, bid_agent)
+        if round_data:
+            data_batch += round_data
+            played_rounds += 1
+    return data_batch
+
+
+class PhaseBatch(NamedTuple):
+    # the Decisions of a whole batch plus their GAE results; calls: (N, ...), plays: (B, 13, ...)
+    observations: torch.Tensor
+    states: torch.Tensor
+    legal_masks: torch.Tensor
+    actions: torch.Tensor
+    log_probs: torch.Tensor
+    anchor_probs: torch.Tensor
+    advantages: torch.Tensor        # normalized
+    returns: torch.Tensor
+
+
+class Batch(NamedTuple):
+    calls: PhaseBatch
+    plays: PhaseBatch
+
+
+def _phase_batch(rows: list[tuple[np.ndarray, ...]], combine) -> PhaseBatch:
+    # rows: one tuple of fields per seat-round; combine: np.concatenate for calls, np.stack for plays
+    return PhaseBatch(*(torch.from_numpy(combine(field)) for field in zip(*rows)))
+
+
+def to_tensors(seat_rounds: list[SeatRound], advantages: list[np.ndarray], returns: list[np.ndarray]) -> Batch:
+    calls, plays = [], []
+    for r, adv, ret in zip(seat_rounds, advantages, returns):
+        num_calls = len(r.calls.actions)
+        calls.append((*r.calls, adv[:num_calls], ret[:num_calls]))
+        if len(r.plays.actions):
+            plays.append((*r.plays, adv[num_calls:], ret[num_calls:]))
+    return Batch(calls=_phase_batch(calls, np.concatenate), plays=_phase_batch(plays, np.stack))

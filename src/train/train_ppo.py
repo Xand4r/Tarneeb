@@ -1,0 +1,163 @@
+import dataclasses
+import random
+import time
+from pathlib import Path
+
+import torch
+
+from agents import HeuristicAgent, RLAgent
+from model.networks import TarneebPolicyNet, TarneebValueNet
+from train import ppo, rollout
+from train.evaluate import evaluation
+from train.pretrain_bidding import BATCH_SIZE, DATA_DIR, MODELS_DIR, VAL_CHUNKS, evaluate, pick_device, train_epoch
+
+# Run from src/: python -m train.train_ppo
+
+PRETRAINED = MODELS_DIR / "pretrain_earlystopping3_v2.pt"
+
+
+@dataclasses.dataclass
+class TrainState:
+    # everything besides weights and optimizers that a resumed run needs; saved with dataclasses.asdict
+    iteration: int = 0                      # the next iteration to run
+    own_bidding: bool = False               # True: the agent bids itself and its calls get trained
+    switch_iteration: int | None = None
+    best_score: float = float("-inf")       # best evaluation score since the bidding last changed hands
+    history: list[dict] = dataclasses.field(default_factory=list)     # the statistics of every iteration
+
+
+def save_checkpoint(path: Path, policy: TarneebPolicyNet, config: dict, critic: TarneebValueNet,
+                    policy_opt: torch.optim.Optimizer, value_opt: torch.optim.Optimizer, state: TrainState) -> None:
+    torch.save({
+        "state_dict": policy.state_dict(),      # the same keys as the pretrained checkpoint
+        "config": config,
+        "critic": critic.state_dict(),
+        "policy_opt": policy_opt.state_dict(),
+        "value_opt": value_opt.state_dict(),
+        "train_state": dataclasses.asdict(state),
+    }, path)
+
+
+def retrain_calling_head(policy: TarneebPolicyNet, num_chunks: int) -> tuple[float, float]:
+    # trains only the calling head on the BC data, the backbone frozen: gives the head back what the backbone's
+    # changes during heuristic bidding took from it; returns the BC validation loss before and after
+    paths = sorted(DATA_DIR.glob("chunk_*.npz"))
+    train_paths, val_paths = paths[:-VAL_CHUNKS][:num_chunks], paths[-VAL_CHUNKS:]
+    device = pick_device()
+    criterion = torch.nn.CrossEntropyLoss()
+    policy.to(device)
+    for param in policy.parameters():
+        param.requires_grad = False
+    for param in policy.calling_head.parameters():
+        param.requires_grad = True
+    head_opt = torch.optim.Adam(policy.calling_head.parameters(), lr=1e-3)
+    before = evaluate(policy, criterion, val_paths, BATCH_SIZE, device)
+    train_epoch(policy, head_opt, criterion, train_paths, BATCH_SIZE, device)
+    after = evaluate(policy, criterion, val_paths, BATCH_SIZE, device)
+    for param in policy.parameters():
+        param.requires_grad = True
+    policy.to("cpu")
+    return before, after
+
+
+def log_line(stats: dict) -> str:
+    bidding = "own" if stats["own_bidding"] else "heuristic"
+    line = (f"it {stats['iteration']:5d} | bids: {bidding:9s} | {stats['seconds']:4.1f} s"
+            f" | value {stats['value_loss']:.3f} | kl {stats['play_approx_kl']:.4f}"
+            f" | clip {stats['play_clip_frac']:.2f} | entropy {stats['play_entropy']:.3f}")
+    if "anchor_kl" in stats:
+        line += f" | calls: kl {stats['call_approx_kl']:.4f}, anchor {stats['anchor_kl']:.3f}"
+    if "eval_mean" in stats:
+        line += f" | eval {stats['eval_mean']:+.2f} ± {stats['eval_se']:.2f}"
+    if stats["critic_only"]:
+        line += " | critic warm-up"
+    return line
+
+
+def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None = None, iterations: int = 2000,
+         switch_at: int | None = None, critic_warmup: int = 5, head_retrain_chunks: int = 12,
+         rounds_per_batch: int = 256, eval_every: int = 10, eval_deals: int = 200, snapshot_every: int = 500,
+         seed: int = 0, policy_lr=3e-4, critic_lr=1e-3, clip_eps=0.2, minibatch_size=256, epochs=5,
+         max_grad_norm=0.5, kl_coef=0.5, entropy_coef=0.01, discount_factor=1.0, gae_lambda=0.95) -> None:
+    # switch_at: the iteration from which the agent bids itself (None: never)
+    # critic_warmup: iterations at the start and after the switch in which only the critic learns
+    # head_retrain_chunks: BC chunks (50k decisions each) for retraining the calling head at the switch
+    run_dir = MODELS_DIR / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # resume: everything from our own checkpoint; fresh start: only the policy from the pretrained one
+    ckpt = torch.load(resume_from if resume_from is not None else start_from, map_location="cpu")
+    config = ckpt["config"]
+    policy = TarneebPolicyNet(**config)
+    policy.load_state_dict(ckpt["state_dict"])
+    critic = TarneebValueNet()
+    policy_opt = torch.optim.Adam(policy.parameters(), lr=policy_lr)
+    value_opt = torch.optim.Adam(critic.parameters(), lr=critic_lr)
+    state = TrainState()
+    if resume_from is not None:
+        critic.load_state_dict(ckpt["critic"])
+        policy_opt.load_state_dict(ckpt["policy_opt"])
+        value_opt.load_state_dict(ckpt["value_opt"])
+        state = TrainState(**ckpt["train_state"])
+
+    rng = random.Random(seed + state.iteration)        # a resumed run goes on with new random numbers
+    torch.manual_seed(seed + state.iteration)
+    rl_agent = RLAgent(policy)
+    heuristic = HeuristicAgent(random.Random(rng.random()))
+
+    try:
+        for iteration in range(state.iteration, iterations):
+            start = time.perf_counter()
+            switch_info = {}
+            if not state.own_bidding and switch_at is not None and iteration >= switch_at:
+                # retrain first: if it fails, the saved state hasn't switched yet and a resume tries again
+                before, after = retrain_calling_head(policy, head_retrain_chunks)
+                switch_info = dict(bc_loss_before_retrain=before, bc_loss_after_retrain=after)
+                state.own_bidding = True
+                state.switch_iteration = iteration
+                state.best_score = float("-inf")       # evaluations with own bidding aren't comparable to earlier ones
+                print(f"switch: the agent bids itself from iteration {iteration} on; calling head retrained,"
+                      f" BC validation loss {before:.4f} -> {after:.4f}")
+            bidding_changed_at = state.switch_iteration if state.own_bidding else 0
+            critic_only = iteration - bidding_changed_at < critic_warmup
+
+            bid_agent = None if state.own_bidding else heuristic     # None: the agent bids and its calls are recorded
+            seat_rounds = rollout.collect_batch(rl_agent, rng, rounds_per_batch, bid_agent)
+            advantages, returns = ppo.compute_advantages(seat_rounds, critic, discount_factor=discount_factor,
+                                                         gae_lambda=gae_lambda)
+            batch = rollout.to_tensors(seat_rounds, advantages, returns)
+            stats = ppo.ppo_update(policy, critic, policy_opt, value_opt, batch, clip_eps=clip_eps,
+                                   minibatch_size=minibatch_size, epochs=epochs, max_grad_norm=max_grad_norm,
+                                   kl_coef=kl_coef, entropy_coef=entropy_coef, update_policy=not critic_only)
+            stats.update(iteration=iteration, own_bidding=state.own_bidding, critic_only=critic_only,
+                         seconds=time.perf_counter() - start, **switch_info)
+
+            evaluated = iteration % eval_every == 0
+            improved = False
+            if evaluated:
+                stats["eval_mean"], stats["eval_se"] = evaluation(policy, num_deals=eval_deals,
+                                                                  rl_calls=state.own_bidding)
+                improved = stats["eval_mean"] > state.best_score
+                if improved:
+                    state.best_score = stats["eval_mean"]
+
+            state.history.append(stats)
+            print(log_line(stats))
+            state.iteration = iteration + 1
+            if evaluated:
+                save_checkpoint(run_dir / "latest.pt", policy, config, critic, policy_opt, value_opt, state)
+            if improved:        # one file per bidding mode: their scores aren't comparable
+                bidding = "own" if state.own_bidding else "heuristic"
+                save_checkpoint(run_dir / f"best_{bidding}_bidding.pt", policy, config, critic, policy_opt,
+                                value_opt, state)
+            if state.iteration % snapshot_every == 0:
+                save_checkpoint(run_dir / f"iter_{state.iteration:05d}.pt", policy, config, critic, policy_opt,
+                                value_opt, state)
+    except KeyboardInterrupt:
+        print("stopped by hand")
+    finally:
+        save_checkpoint(run_dir / "latest.pt", policy, config, critic, policy_opt, value_opt, state)
+
+
+if __name__ == "__main__":
+    main(run_name="ppo_run1", iterations=200, switch_at=50)

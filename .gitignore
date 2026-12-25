@@ -1,0 +1,12 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# IDE and OS files
+.idea/
+.DS_Store
+
+# generated: bidding datasets (python -m train.pretraining_data_generation) and checkpoints
+data/
+models/

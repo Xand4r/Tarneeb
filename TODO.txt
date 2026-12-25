@@ -1,0 +1,80 @@
+TODO
+====
+
+[x] Double / Quadruple
+
+
+[ ] Re-raising your own bid?
+----------------------------
+Not sure yet if this is a valid rule: if the other three players all make
+word calls after a bid, can the highest bidder still raise their own bid?
+- Right now they can't: bidding ends when call_counter reaches 4.
+- If it is valid: in step(), end at 5 instead of 4 once there is a bid, so
+  the bidder gets one more turn (raise, or a word call to end the bidding).
+  Also update the call_counter comment and the Bidding section of the README.
+
+
+[x] Kaboot scoring
+
+
+[x] Know all dakeks, not just the first
+
+
+[ ] Heuristic calling bot
+-------------------------
+A rule-based bot for the bidding phase that calls the way humans do, so
+the bot learns what the word calls (and bids) mean to human players.
+- Write down what each word call means as a condition on the hand
+  (e.g. "HELPER = at least X points in ...").
+- Also write down what the bids signal beyond their literal meaning.
+- Implement it as an Agent in agents.py (bidding phase only).
+- Use it to generate labelled bidding data and pretrain the bidding head
+  on it (behaviour cloning).
+- Then continue with self-play, anchored to it by a KL penalty
+  (see Ideas).
+
+
+[ ] Other open items
+--------------------
+- from_state: accept last_trick.
+- Match goal: put the goal into Observation.
+- Matches with random players never end (about -3.2 points per team per
+  round, so nobody reaches the goal). Add an end condition, e.g. a lower
+  score limit or a maximum number of rounds.
+- Can players at the table look back at all calls, or only remember them?
+  If only remember: calls need the same treatment as played cards
+  (Observation shows only recent calls, the rest comes from memory).
+
+
+Ideas
+=====
+
+Goal
+- A superhuman bot, trained mainly through self-play.
+- Card counting is fine, as long as it comes from the bot's own memory
+  and not from the Observation. Observation = what a human sees at the
+  table.
+
+Architecture
+- One network: a transformer over the events of the round (= memory),
+  with a shared body and two heads: one for bidding, one for playing.
+  Legal-action masks separate the phases.
+- At its own turns the bot sees curr_trick + last_trick, which always
+  contain every card played since its previous turn. So the stream of
+  observations is complete, and the memory can rebuild every played card
+  and who played it.
+- Asymmetric actor-critic: during training the critic may see everything
+  (all four hands, round.played). Only the policy is limited to the
+  Observation. The critic is thrown away before playing humans.
+- Auxiliary belief head: from the memory, predict which seat holds each
+  unseen card. Labels come free from the simulator. Forces the memory to
+  track cards and voids, and shows what the bot believes.
+
+Keeping the calls human (KL anchor)
+- Word calls have no rule effect, so pure self-play invents its own
+  private language that humans don't understand.
+- Fix: pretrain the bidding head on the heuristic calling bot, then during
+  self-play add a penalty on the KL divergence between the bidding head
+  and that pretrained policy. Self-play can still improve, but can't
+  redefine what the calls mean. (Same idea as piKL, used for Meta's
+  Diplomacy bot Cicero.)
