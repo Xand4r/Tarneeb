@@ -1,3 +1,4 @@
+import argparse
 import copy
 import os
 import platform
@@ -22,6 +23,7 @@ from train.train_ppo import PRETRAINED, retrain_calling_head
 # Measures how fast this machine runs the training of train_ppo.py with its default settings.
 # Run from src/: python -m train.benchmark
 # Writes docs/benchmark_<system>.md, so the numbers of different machines can be compared side by side.
+# python -m train.benchmark <name> writes docs/benchmark_<system>_<name>.md instead, to keep earlier results.
 
 ROUNDS = 256                # rounds per batch, as in train_ppo
 PARALLEL_ROUNDS = 64        # rounds per process in the parallel rollout test
@@ -111,7 +113,7 @@ def update_time(policy: TarneebPolicyNet, critic: TarneebValueNet, batch: rollou
     return timed(lambda: ppo.ppo_update(policy, critic, policy_opt, value_opt, batch), device)[1]
 
 
-def main() -> None:
+def main(name: str | None = None) -> None:
     torch.manual_seed(0)
     devices = ["cpu"] + ["cuda"] * torch.cuda.is_available() + ["mps"] * torch.backends.mps.is_available()
     gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "MPS (Apple GPU)" if "mps" in devices else "none"
@@ -123,12 +125,16 @@ def main() -> None:
     print("measuring rollouts ...")
 
     phases = {"heuristic bidding": heuristic, "own bidding": None}
-    rollouts: dict[str, float] = {}
+    rollouts: dict[str, dict[str, float]] = {device: {} for device in devices}
     prepare: dict[str, float] = {}
     batches: dict[str, rollout.Batch] = {}
     critic = TarneebValueNet()
     for phase, bid_agent in phases.items():
-        seat_rounds, rollouts[phase] = timed(lambda: rollout.collect_batch(agent, rng, ROUNDS, bid_agent))
+        for device in devices:
+            device_agent = RLAgent(copy.deepcopy(policy).to(device))
+            rollout.collect_batch(device_agent, rng, 8, bid_agent)      # warm-up
+            seat_rounds, rollouts[device][phase] = timed(
+                lambda: rollout.collect_batch(device_agent, rng, ROUNDS, bid_agent), device)
         batches[phase], prepare[phase] = timed(lambda: rollout.to_tensors(seat_rounds,
                                                                           *ppo.compute_advantages(seat_rounds, critic)))
     print("measuring updates ...")
@@ -151,8 +157,9 @@ def main() -> None:
 
     fastest_device = min(devices, key=lambda d: updates[d]["heuristic bidding"])
     best_processes = max(parallel, key=lambda n: parallel[n])
-    iteration_now = rollouts["heuristic bidding"] + prepare["heuristic bidding"] \
-        + updates["cpu"]["heuristic bidding"] + eval_time / 10
+    train_device = pick_device().type
+    iteration_now = rollouts[train_device]["heuristic bidding"] + prepare["heuristic bidding"] \
+        + updates[train_device]["heuristic bidding"] + eval_time / 10
     iteration_best = ROUNDS / parallel[best_processes] + prepare["heuristic bidding"] \
         + updates[fastest_device]["heuristic bidding"] + eval_time / 10
 
@@ -179,14 +186,15 @@ def main() -> None:
         f"## One training iteration ({ROUNDS} rounds, 5 epochs, minibatch 256)",
         "| Step | heuristic bidding | own bidding |",
         "|---|---|---|",
-        "| rollout, one process | " + " | ".join(f"{rollouts[p]:.2f} s ({1000 * rollouts[p] / ROUNDS:.1f} ms per round)"
-                                               for p in phases) + " |",
+        *(f"| rollout on {d}, one process | "
+          + " | ".join(f"{rollouts[d][p]:.2f} s ({1000 * rollouts[d][p] / ROUNDS:.1f} ms per round)" for p in phases)
+          + " |" for d in devices),
         "| advantages + tensors | " + " | ".join(f"{prepare[p]:.2f} s" for p in phases) + " |",
         *(f"| ppo_update on {d} | " + " | ".join(f"{updates[d][p]:.2f} s" for p in phases) + " |" for d in devices),
         f"| evaluation, 200 deals (every 10 iterations) | {eval_time:.2f} s | |",
         f"| calling-head retraining at the switch (once, on {pick_device().type}) | "
         + (f"{retrain:.1f} s" if retrain is not None else "no BC data found") + " | |",
-        f"| network forward pass, batch size 1 (the rollout's main cost) | {1e6 * forward:.0f} µs per decision | |",
+        f"| network forward pass, batch size 1 (the evaluation's main cost) | {1e6 * forward:.0f} µs per decision | |",
         f"| of which one LSTM step: nn.LSTM / nn.LSTMCell (same result) | {1e6 * lstm_step:.0f} µs / {1e6 * cell_step:.0f} µs | |",
         "",
         f"## Parallel rollouts (heuristic bidding, {PARALLEL_ROUNDS} rounds per process)",
@@ -195,17 +203,20 @@ def main() -> None:
         *(f"| {n} | {rate:.0f} | {rate / parallel[1]:.1f}x |" for n, rate in parallel.items()),
         "",
         "## Estimate",
-        f"- as `train_ppo.py` runs now (one process, everything on the CPU): {per_hour(iteration_now)}",
-        f"- with {best_processes} rollout processes and ppo_update on {fastest_device}: {per_hour(iteration_best)}",
+        f"- as `train_ppo.py` runs now (one process, rollout and ppo_update on {train_device}): {per_hour(iteration_now)}",
+        f"- with {best_processes} rollout processes on the CPU and ppo_update on {fastest_device}: {per_hour(iteration_best)}",
         "  (parallel rollouts are not built into train_ppo.py yet)",
         "",
     ]
     text = "\n".join(lines)
     print("\n" + text)
-    path = DOCS_DIR / f"benchmark_{SYSTEM_NAMES.get(platform.system(), platform.system().lower())}.md"
+    suffix = f"_{name}" if name else ""
+    path = DOCS_DIR / f"benchmark_{SYSTEM_NAMES.get(platform.system(), platform.system().lower())}{suffix}.md"
     path.write_text(text, encoding="utf-8")
     print(f"written to {path}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("name", nargs="?", help="added to the name of the result file")
+    main(parser.parse_args().name)

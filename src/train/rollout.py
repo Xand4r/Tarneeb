@@ -1,11 +1,13 @@
 import random
+from collections.abc import Generator
 from typing import NamedTuple
 
 import numpy as np
 import torch
 
 from agents import HeuristicAgent, RLAgent
-from model.encoding import ACTOR_ENCODING_SIZE, CRITIC_ENCODING_SIZE, encode_critic
+from model.encoding import ACTOR_ENCODING_SIZE, CRITIC_ENCODING_SIZE, encode, encode_critic
+from model.networks import TarneebPolicyNet, legal_mask, masked_distribution
 from tarneeb import cards, game
 from tarneeb.game import Phase, TarneebRound
 from train.pretraining_data_generation import BLENDING
@@ -25,6 +27,15 @@ class SeatRound(NamedTuple):
     calls: Decisions        # 0 rows when bid_agent did the bidding
     plays: Decisions        # 13 rows, 0 after a redeal
     reward: float           # (own team - other team) / 13
+
+
+class Request(NamedTuple):
+    # a decision that a round is waiting for; the answer is (logit index, log-probability)
+    phase: Phase
+    seat: int
+    first_card: bool            # the seat's first card of the round: its LSTM starts from no memory
+    observation: np.ndarray     # (ACTOR_ENCODING_SIZE,)
+    legal_mask: np.ndarray      # (NUM_CALLS or NUM_CARDS,)
 
 
 NO_ANCHOR = np.zeros(0, np.float32)     # plays have no anchor
@@ -48,8 +59,10 @@ def _heuristic_anchor(heuristic: HeuristicAgent, obs: game.Observation, legal_ac
     return anchor
 
 
-def play_round(agent: RLAgent, rng: random.Random, bid_agent: game.Agent | None = None) -> list[SeatRound]:
-    # bid_agent bids instead of agent, unrecorded; returns [] if its bidding ended in a redeal
+def play_round(rng: random.Random, bid_agent: game.Agent | None = None
+               ) -> Generator[Request, tuple[int, float], list[SeatRound]]:
+    # a generator: pauses at every decision of the network, so collect_batch can answer many rounds at once
+    # bid_agent bids instead of the network, unrecorded; returns [] if its bidding ended in a redeal
     deck = cards.Deck()
     deck.shuffle(rng)
     round_ = TarneebRound(rng.randrange(4), deck.deal())
@@ -64,15 +77,18 @@ def play_round(agent: RLAgent, rng: random.Random, bid_agent: game.Agent | None 
         if phase == Phase.BIDDING and bid_agent is not None:
             action = bid_agent.act(obs, legal_actions)
         else:
-            action, log_prob, obs_encoding, legal_mask = agent.sample(obs, legal_actions)
+            obs_encoding = encode(obs)
+            mask = legal_mask(legal_actions, phase)
+            first_card = phase == Phase.PLAYING and len(obs.hand) == game.NUM_TRICKS
+            logit_index, log_prob = yield Request(phase, seat, first_card, obs_encoding, mask)
             state_encoding = encode_critic(obs, round_.hands, round_.played)
             if phase == Phase.BIDDING:
-                logit_index = action - game.BID_ACTIONS.start
+                action = logit_index + game.BID_ACTIONS.start
                 anchor_probs = _heuristic_anchor(heuristic, obs, legal_actions)
             else:
-                logit_index = action
+                action = logit_index
                 anchor_probs = NO_ANCHOR
-            records[phase][seat].append((obs_encoding, state_encoding, legal_mask, logit_index, log_prob, anchor_probs))
+            records[phase][seat].append((obs_encoding, state_encoding, mask, logit_index, log_prob, anchor_probs))
         round_.step(action)
 
     if round_.highest_bid is None and bid_agent is not None:
@@ -84,16 +100,73 @@ def play_round(agent: RLAgent, rng: random.Random, bid_agent: game.Agent | None 
             for seat in range(4)]
 
 
+def _play_counted_round(rng: random.Random, bid_agent: game.Agent | None
+                        ) -> Generator[Request, tuple[int, float], list[SeatRound]]:
+    # deals again until a round doesn't end in a redeal of bid_agent
+    while True:
+        round_data = yield from play_round(rng, bid_agent)
+        if round_data:
+            return round_data
+
+
+class _BatchedPolicy:
+    # answers the waiting decisions of many rounds with one forward pass per phase
+    def __init__(self, policy: TarneebPolicyNet, num_rounds: int) -> None:
+        self.policy = policy
+        self.device = next(policy.parameters()).device
+        # the LSTM memory of every seat in every round
+        self.h = torch.zeros(num_rounds, 4, policy.playing_head.lstm.hidden_size, device=self.device)
+        self.c = torch.zeros_like(self.h)
+
+    def answer(self, requests: dict[int, Request]) -> dict[int, tuple[int, float]]:
+        # requests and answers by round number
+        answers = {}
+        for phase in (Phase.BIDDING, Phase.PLAYING):
+            rounds = [i for i, request in requests.items() if request.phase == phase]
+            if not rounds:
+                continue
+            waiting = [requests[i] for i in rounds]
+            observations = torch.from_numpy(np.stack([r.observation for r in waiting])).to(self.device)
+            masks = torch.from_numpy(np.stack([r.legal_mask for r in waiting])).to(self.device)
+            if phase == Phase.BIDDING:
+                logits = self.policy.call_logits(observations)
+            else:
+                logits = self._playing_logits(observations, rounds, waiting)
+            dist = masked_distribution(logits, masks)
+            indices = dist.sample()
+            log_probs = dist.log_prob(indices)
+            answers.update(zip(rounds, zip(indices.tolist(), log_probs.tolist())))
+        return answers
+
+    def _playing_logits(self, observations: torch.Tensor, rounds: list[int], waiting: list[Request]) -> torch.Tensor:
+        round_idx = torch.tensor(rounds, device=self.device)
+        seat_idx = torch.tensor([r.seat for r in waiting], device=self.device)
+        first_card = torch.tensor([r.first_card for r in waiting], device=self.device).unsqueeze(1)
+        h = self.h[round_idx, seat_idx].masked_fill(first_card, 0.0)
+        c = self.c[round_idx, seat_idx].masked_fill(first_card, 0.0)
+        logits, (h, c) = self.policy.playing_logits(observations.unsqueeze(1), (h.unsqueeze(0), c.unsqueeze(0)))
+        self.h[round_idx, seat_idx] = h.squeeze(0)
+        self.c[round_idx, seat_idx] = c.squeeze(0)
+        return logits.squeeze(1)        # one turn per round: (B, 1, NUM_CARDS) -> (B, NUM_CARDS)
+
+
+@torch.no_grad()
 def collect_batch(agent: RLAgent, rng: random.Random, num_rounds: int,
                   bid_agent: game.Agent | None = None) -> list[SeatRound]:
-    data_batch = []
-    played_rounds = 0
-    while played_rounds < num_rounds:
-        round_data = play_round(agent, rng, bid_agent)
-        if round_data:
-            data_batch += round_data
-            played_rounds += 1
-    return data_batch
+    # plays all rounds side by side: the network answers one decision of every round at a time, on the policy's device
+    policy = _BatchedPolicy(agent.policy, num_rounds)
+    rounds = [_play_counted_round(random.Random(rng.random()), bid_agent) for _ in range(num_rounds)]
+    finished: list[list[SeatRound]] = [[] for _ in range(num_rounds)]
+    requests = {i: next(round_) for i, round_ in enumerate(rounds)}
+    while requests:
+        answers = policy.answer(requests)
+        requests = {}
+        for i, answer in answers.items():
+            try:
+                requests[i] = rounds[i].send(answer)
+            except StopIteration as stop:       # the round is over: its return value comes with the exception
+                finished[i] = stop.value
+    return [seat_round for round_data in finished for seat_round in round_data]
 
 
 class PhaseBatch(NamedTuple):

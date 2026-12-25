@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import random
 import time
@@ -43,6 +44,7 @@ def retrain_calling_head(policy: TarneebPolicyNet, num_chunks: int) -> tuple[flo
     # changes during heuristic bidding took from it; returns the BC validation loss before and after
     paths = sorted(DATA_DIR.glob("chunk_*.npz"))
     train_paths, val_paths = paths[:-VAL_CHUNKS][:num_chunks], paths[-VAL_CHUNKS:]
+    home = next(policy.parameters()).device
     device = pick_device()
     criterion = torch.nn.CrossEntropyLoss()
     policy.to(device)
@@ -56,7 +58,7 @@ def retrain_calling_head(policy: TarneebPolicyNet, num_chunks: int) -> tuple[flo
     after = evaluate(policy, criterion, val_paths, BATCH_SIZE, device)
     for param in policy.parameters():
         param.requires_grad = True
-    policy.to("cpu")
+    policy.to(home)
     return before, after
 
 
@@ -88,9 +90,10 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
     # resume: everything from our own checkpoint; fresh start: only the policy from the pretrained one
     ckpt = torch.load(resume_from if resume_from is not None else start_from, map_location="cpu")
     config = ckpt["config"]
-    policy = TarneebPolicyNet(**config)
+    device = pick_device()
+    policy = TarneebPolicyNet(**config).to(device)     # before the optimizers: they keep the parameters' device
     policy.load_state_dict(ckpt["state_dict"])
-    critic = TarneebValueNet()
+    critic = TarneebValueNet().to(device)
     policy_opt = torch.optim.Adam(policy.parameters(), lr=policy_lr)
     value_opt = torch.optim.Adam(critic.parameters(), lr=critic_lr)
     state = TrainState()
@@ -135,7 +138,9 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
             evaluated = iteration % eval_every == 0
             improved = False
             if evaluated:
-                stats["eval_mean"], stats["eval_se"] = evaluation(policy, num_deals=eval_deals,
+                # evaluation plays one decision at a time, which is faster on the CPU
+                cpu_policy = copy.deepcopy(policy).to("cpu")
+                stats["eval_mean"], stats["eval_se"] = evaluation(cpu_policy, num_deals=eval_deals,
                                                                   rl_calls=state.own_bidding)
                 improved = stats["eval_mean"] > state.best_score
                 if improved:
