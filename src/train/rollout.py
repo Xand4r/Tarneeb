@@ -115,8 +115,9 @@ def _play_counted_round(rng: random.Random, bid_agent: game.Agent | None
 
 class _BatchedPolicy:
     # answers the waiting decisions of many rounds with one forward pass per phase
-    def __init__(self, policy: TarneebPolicyNet, num_rounds: int) -> None:
+    def __init__(self, policy: TarneebPolicyNet, num_rounds: int, best_moves: bool = False) -> None:
         self.policy = policy
+        self.best_moves = best_moves    # True: always the most likely move instead of drawing one
         self.device = next(policy.parameters()).device
         # the LSTM memory of every seat in every round
         self.h = torch.zeros(num_rounds, 4, policy.playing_head.lstm.hidden_size, device=self.device)
@@ -137,7 +138,7 @@ class _BatchedPolicy:
             else:
                 logits = self._playing_logits(observations, rounds, waiting)
             dist = masked_distribution(logits, masks)
-            indices = dist.sample()
+            indices = dist.probs.argmax(dim=-1) if self.best_moves else dist.sample()
             log_probs = dist.log_prob(indices)
             answers.update(zip(rounds, zip(indices.tolist(), log_probs.tolist())))
         return answers
@@ -154,11 +155,29 @@ class _BatchedPolicy:
         return logits.squeeze(1)        # one turn per round: (B, 1, NUM_CARDS) -> (B, NUM_CARDS)
 
 
+class _TwoPolicies:
+    # two networks against each other: in round i, policy plays the seats of team i % 2 and opponent the others
+    def __init__(self, policy: TarneebPolicyNet, opponent: TarneebPolicyNet, num_rounds: int, best_moves: bool) -> None:
+        self.sides = [_BatchedPolicy(p, num_rounds, best_moves) for p in (policy, opponent)]
+
+    def answer(self, requests: dict[int, Request]) -> dict[int, tuple[int, float]]:
+        answers = {}
+        for side, batched_policy in enumerate(self.sides):
+            answers.update(batched_policy.answer({i: request for i, request in requests.items()
+                                                  if (request.seat + i) % 2 == side}))
+        return answers
+
+
 @torch.no_grad()
-def play_side_by_side(policy: TarneebPolicyNet, rounds: list[Generator[Request, tuple[int, float], Any]]) -> list[Any]:
+def play_side_by_side(policy: TarneebPolicyNet, rounds: list[Generator[Request, tuple[int, float], Any]],
+                      best_moves: bool = False, opponent: TarneebPolicyNet | None = None) -> list[Any]:
     # runs all rounds to their end and returns their results, in order: the network answers one decision of every
-    # round at a time, on the policy's device
-    batched_policy = _BatchedPolicy(policy, len(rounds))
+    # round at a time, on the policy's device; best_moves: see _BatchedPolicy
+    # opponent: a second network that plays against policy, see _TwoPolicies
+    if opponent is None:
+        batched_policy = _BatchedPolicy(policy, len(rounds), best_moves)
+    else:
+        batched_policy = _TwoPolicies(policy, opponent, len(rounds), best_moves)
     results: list[Any] = [None] * len(rounds)
     answers: dict[int, tuple[int, float] | None] = dict.fromkeys(range(len(rounds)))    # None starts a generator
     while answers:

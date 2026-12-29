@@ -26,9 +26,11 @@ python -m train.train_ppo
 python -m train.benchmark
 ```
 
+`train.train_ppo` is set up as the last of three long runs and continues from the local checkpoints of the earlier ones in `models/`, which are not in the repository. To train from scratch, call its `main` with a new `run_name`, `start_from` set to the checkpoint that `pretrain_bidding` saved, and `switch_at` set to the iteration from which the bot should bid itself. The final bot and the statistics of the whole training are in [results/](results/README.md).
+
 In PyCharm the run button works directly, because `src` is marked as Sources Root.
 
-Requires Python 3.10+. `model/encoding.py` needs NumPy; the network and `pretrain_bidding.py` need PyTorch, and its loss plot needs matplotlib.
+Requires Python 3.10+. `model/encoding.py` needs NumPy; the network and `pretrain_bidding.py` need PyTorch, and its loss plot and the progress window of `train_ppo.py` need matplotlib.
 
 ## Project structure
 
@@ -39,12 +41,13 @@ Requires Python 3.10+. `model/encoding.py` needs NumPy; the network and `pretrai
 | `src/agents/` | one file per agent: `human_agent.py`, `random_agent.py`, `heuristic_agent.py` (`HeuristicAgent` and its scoring values), `rl_agent.py` (`RLAgent`, the network as a player) |
 | `src/model/encoding.py` | Turns an `Observation` into a fixed-size vector for a neural network; `encode_critic()` adds the hidden hands and played cards for the value network; `describe()` shows an encoding in words |
 | `src/model/networks.py` | `TarneebPolicyNet` (calling and playing heads) and `TarneebValueNet` (critic) |
-| `src/train/` | `pretraining_data_generation.py` (bidding dataset from the `HeuristicAgent`), `pretrain_bidding.py` (behaviour cloning), `rollout.py` (self-play data), `ppo.py` (GAE and the PPO update), `evaluate.py` (duplicate deals against the `HeuristicAgent`), `train_ppo.py` (the training loop), `progress_plot.py` (its live progress window, also saved as `models/<run_name>/progress.png`), `benchmark.py` (how fast a machine trains) |
+| `src/train/` | `pretraining_data_generation.py` (bidding dataset from the `HeuristicAgent`), `pretrain_bidding.py` (behaviour cloning), `rollout.py` (self-play data), `ppo.py` (GAE and the PPO update), `evaluate.py` (duplicate deals against the `HeuristicAgent` or an older version, and how the use of the word calls changed), `train_ppo.py` (the training loop), `progress_plot.py` (its live progress window, also saved as `models/<run_name>/progress.png`), `benchmark.py` (how fast a machine trains) |
 | `src/play.py` | Entry point: a match in the terminal |
 | `src/show_heuristic.py` | Shows how the `HeuristicAgent` bids one deal |
 | `docs/encoding.md` | Layout of the encoding and why it looks like this |
 | `docs/benchmark_<system>.md` | Training speed of a machine, written by `train/benchmark.py` |
-| `data/`, `models/` | Generated datasets and saved checkpoints |
+| `results/` | The final bot, the training statistics as one CSV file, and what its columns mean |
+| `data/`, `models/` | Generated datasets and saved checkpoints (not in the repository) |
 
 ## Rules
 

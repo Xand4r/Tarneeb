@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import random
 import time
 from pathlib import Path
@@ -8,7 +9,7 @@ import torch
 from agents import HeuristicAgent, RLAgent
 from model.networks import TarneebPolicyNet, TarneebValueNet
 from train import ppo, rollout
-from train.evaluate import evaluation
+from train.evaluate import WordUsage, evaluation, evaluation_against
 from train.pretrain_bidding import BATCH_SIZE, DATA_DIR, MODELS_DIR, VAL_CHUNKS, evaluate, pick_device, train_epoch
 from train.progress_plot import ProgressPlot
 
@@ -29,6 +30,8 @@ class TrainState:
 
 def save_checkpoint(path: Path, policy: TarneebPolicyNet, config: dict, critic: TarneebValueNet,
                     policy_opt: torch.optim.Optimizer, value_opt: torch.optim.Optimizer, state: TrainState) -> None:
+    # written next to the old file first: a crash while saving can't destroy the last good checkpoint
+    unfinished = path.with_suffix(".tmp")
     torch.save({
         "state_dict": policy.state_dict(),      # the same keys as the pretrained checkpoint
         "config": config,
@@ -36,7 +39,8 @@ def save_checkpoint(path: Path, policy: TarneebPolicyNet, config: dict, critic: 
         "policy_opt": policy_opt.state_dict(),
         "value_opt": value_opt.state_dict(),
         "train_state": dataclasses.asdict(state),
-    }, path)
+    }, unfinished)
+    os.replace(unfinished, path)
 
 
 def retrain_calling_head(policy: TarneebPolicyNet, num_chunks: int) -> tuple[float, float]:
@@ -71,19 +75,45 @@ def log_line(stats: dict) -> str:
         line += f" | calls: kl {stats['call_approx_kl']:.4f}, anchor {stats['anchor_kl']:.3f}"
     if "eval_mean" in stats:
         line += f" | eval {stats['eval_mean']:+.2f} ± {stats['eval_se']:.2f}"
+        if "changed_calls" in stats:
+            line += f", card play only {stats['card_eval_mean']:+.2f}, other calls {stats['changed_calls']:.0%}"
+    if "reference_eval_mean" in stats:
+        line += f", vs. old self {stats['reference_eval_mean']:+.2f} ± {stats['reference_eval_se']:.2f}"
+    if "benchmark_eval_mean" in stats:
+        line += f", vs. benchmark {stats['benchmark_eval_mean']:+.2f} ± {stats['benchmark_eval_se']:.2f}"
+        word, change = max(stats["word_usage_change"].items(), key=lambda item: abs(item[1]))
+        line += f", largest word change {word} {change:+.1f} pp"
     if stats["critic_only"]:
         line += " | critic warm-up"
     return line
 
 
+def load_policy(path: Path, device: torch.device) -> TarneebPolicyNet:
+    ckpt = torch.load(path, map_location="cpu")
+    policy = TarneebPolicyNet(**ckpt["config"]).to(device)
+    policy.load_state_dict(ckpt["state_dict"])
+    return policy
+
+
+def decayed_lr(iteration: int, first: int, last: int, start_lr: float, end_lr: float) -> float:
+    # falls by the same percentage every iteration, from start_lr at first to end_lr at last
+    progress = min(max((iteration - first) / max(last - first, 1), 0.0), 1.0)
+    return start_lr * (end_lr / start_lr) ** progress
+
+
 def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None = None, iterations: int = 2000,
-         switch_at: int | None = None, critic_warmup: int = 5, head_retrain_chunks: int = 12,
-         rounds_per_batch: int = 256, eval_every: int = 10, eval_deals: int = 200, snapshot_every: int = 500,
-         seed: int = 0, policy_lr=3e-4, critic_lr=1e-3, clip_eps=0.2, minibatch_size=256, epochs=5,
-         max_grad_norm=0.5, kl_coef=0.5, entropy_coef=0.01, discount_factor=1.0, gae_lambda=0.95) -> None:
+         switch_at: int | None = None, critic_warmup: int = 20, head_retrain_chunks: int = 12,
+         rounds_per_batch: int = 256, eval_every: int = 10, eval_deals: int = 1000, snapshot_every: int = 500,
+         reference: Path | None = None, benchmark: Path | None = None, reference_deals: int = 2000,
+         seed: int = 0, policy_lr=3e-4, policy_lr_end: float | None = None, lr_decay_from: int = 0, critic_lr=1e-3,
+         clip_eps=0.2, minibatch_size=256, epochs=5, max_grad_norm=0.5, kl_coef=0.5, entropy_coef=0.01,
+         discount_factor=1.0, gae_lambda=0.95) -> None:
     # switch_at: the iteration from which the agent bids itself (None: never)
     # critic_warmup: iterations at the start and after the switch in which only the critic learns
     # head_retrain_chunks: BC chunks (50k decisions each) for retraining the calling head at the switch
+    # policy_lr_end: the policy's learning rate falls from policy_lr at iteration lr_decay_from to this one at the end
+    # reference: a checkpoint of an older version that the policy gets compared with at every evaluation
+    # benchmark: a second, newer one; the use of the word calls gets compared with it too
     run_dir = MODELS_DIR / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -103,15 +133,25 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
         value_opt.load_state_dict(ckpt["value_opt"])
         state = TrainState(**ckpt["train_state"])
 
+    reference_policy = load_policy(reference, device) if reference is not None else None
+    benchmark_policy = load_policy(benchmark, device) if benchmark is not None else None
+    word_usage = WordUsage(benchmark_policy) if benchmark_policy is not None else None
+
     rng = random.Random(seed + state.iteration)        # a resumed run goes on with new random numbers
     torch.manual_seed(seed + state.iteration)
     rl_agent = RLAgent(policy)
     heuristic = HeuristicAgent(random.Random(rng.random()))
-    progress = ProgressPlot(run_name, run_dir / "progress.png")
+    progress = ProgressPlot(run_name, run_dir / "progress.png",
+                            reference_name=reference.stem if reference is not None else "",
+                            benchmark_name=benchmark.stem if benchmark is not None else "")
 
     try:
         for iteration in range(state.iteration, iterations):
             start = time.perf_counter()
+            lr = policy_lr if policy_lr_end is None else decayed_lr(iteration, lr_decay_from, iterations, policy_lr,
+                                                                    policy_lr_end)
+            for group in policy_opt.param_groups:       # a resumed optimizer brings its old learning rate along
+                group["lr"] = lr
             switch_info = {}
             if not state.own_bidding and switch_at is not None and iteration >= switch_at:
                 # retrain first: if it fails, the saved state hasn't switched yet and a resume tries again
@@ -133,14 +173,25 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
             stats = ppo.ppo_update(policy, critic, policy_opt, value_opt, batch, clip_eps=clip_eps,
                                    minibatch_size=minibatch_size, epochs=epochs, max_grad_norm=max_grad_norm,
                                    kl_coef=kl_coef, entropy_coef=entropy_coef, update_policy=not critic_only)
-            stats.update(iteration=iteration, own_bidding=state.own_bidding, critic_only=critic_only,
+            stats.update(iteration=iteration, own_bidding=state.own_bidding, critic_only=critic_only, policy_lr=lr,
                          seconds=time.perf_counter() - start, **switch_info)
 
             evaluated = iteration % eval_every == 0
             improved = False
             if evaluated:
-                stats["eval_mean"], stats["eval_se"] = evaluation(policy, num_deals=eval_deals,
-                                                                  rl_calls=state.own_bidding)
+                result = evaluation(policy, num_deals=eval_deals, rl_calls=state.own_bidding)
+                stats.update(eval_mean=result.mean, eval_se=result.se, eval_best_moves=True)
+                if state.own_bidding:       # the same deals with the heuristic's bidding: shows the card play alone
+                    card_result = evaluation(policy, num_deals=eval_deals)
+                    stats.update(changed_calls=result.changed_calls, card_eval_mean=card_result.mean,
+                                 card_eval_se=card_result.se)
+                if reference_policy is not None:
+                    stats["reference_eval_mean"], stats["reference_eval_se"] = evaluation_against(
+                        policy, reference_policy, num_deals=reference_deals)
+                if benchmark_policy is not None:
+                    stats["benchmark_eval_mean"], stats["benchmark_eval_se"] = evaluation_against(
+                        policy, benchmark_policy, num_deals=reference_deals)
+                    stats["word_usage_change"] = word_usage.changes(policy)
                 improved = stats["eval_mean"] > state.best_score
                 if improved:
                     state.best_score = stats["eval_mean"]
@@ -169,4 +220,12 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
 
 
 if __name__ == "__main__":
-    main(run_name="ppo_cardplay1", iterations=500, switch_at=None, snapshot_every=50)
+    # the last long run: continues mega_run2 at iteration 20000 with a looser anchor on the heuristic's bidding
+    # (kl_coef 0.2 -> 0.05), compared with iterations 10000 and 20000; started again, it goes on where it stopped
+    run_name = "mega_run3"
+    first_run = MODELS_DIR / "mega_run1" / "iter_10000.pt"
+    second_run = MODELS_DIR / "mega_run2" / "iter_20000.pt"
+    latest = MODELS_DIR / run_name / "latest.pt"
+    main(run_name=run_name, resume_from=latest if latest.exists() else second_run, reference=first_run,
+         benchmark=second_run, iterations=25000, policy_lr=3e-5, kl_coef=0.05,
+         rounds_per_batch=1024, minibatch_size=1024, eval_every=20, snapshot_every=500)
