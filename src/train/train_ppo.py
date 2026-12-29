@@ -15,7 +15,7 @@ from train.progress_plot import ProgressPlot
 
 # Run from src/: python -m train.train_ppo
 
-PRETRAINED = MODELS_DIR / "pretrain_earlystopping3_v2.pt"
+PRETRAINED = MODELS_DIR / "pretrained.pt"      # made by train.pretrain_bidding
 
 
 @dataclasses.dataclass
@@ -220,12 +220,5 @@ def main(run_name: str, start_from: Path = PRETRAINED, resume_from: Path | None 
 
 
 if __name__ == "__main__":
-    # the last long run: continues mega_run2 at iteration 20000 with a looser anchor on the heuristic's bidding
-    # (kl_coef 0.2 -> 0.05), compared with iterations 10000 and 20000; started again, it goes on where it stopped
-    run_name = "mega_run3"
-    first_run = MODELS_DIR / "mega_run1" / "iter_10000.pt"
-    second_run = MODELS_DIR / "mega_run2" / "iter_20000.pt"
-    latest = MODELS_DIR / run_name / "latest.pt"
-    main(run_name=run_name, resume_from=latest if latest.exists() else second_run, reference=first_run,
-         benchmark=second_run, iterations=25000, policy_lr=3e-5, kl_coef=0.05,
-         rounds_per_batch=1024, minibatch_size=1024, eval_every=20, snapshot_every=500)
+    # a new training: first only the card play, from iteration 1000 on the agent also bids itself
+    main(run_name="run1", iterations=2000, switch_at=1000)

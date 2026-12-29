@@ -26,7 +26,9 @@ python -m train.train_ppo
 python -m train.benchmark
 ```
 
-`train.train_ppo` is set up as the last of three long runs and continues from the local checkpoints of the earlier ones in `models/`, which are not in the repository. To train from scratch, call its `main` with a new `run_name`, `start_from` set to the checkpoint that `pretrain_bidding` saved, and `switch_at` set to the iteration from which the bot should bid itself. The final bot and the statistics of the whole training are in [results/](results/README.md).
+The first three build on each other: the bidding dataset, a network that learns the heuristic's bidding from it (`models/pretrained.pt`), and the self-play training that starts from that network and saves to `models/run1/`. The settings of a run are the arguments of `main` at the end of `train_ppo.py`; `resume_from` continues from a saved checkpoint.
+
+The final bot and the statistics of its whole training are in [results/](results/README.md).
 
 In PyCharm the run button works directly, because `src` is marked as Sources Root.
 

@@ -30,6 +30,10 @@ bot = RLAgent(policy)       # one agent can play several seats, e.g. TarneebGame
 
 `RLAgent` draws its moves from the network's probabilities. The scores above were measured with the most likely move instead.
 
+## Settings of the last run
+
+`mega_run3` continued from iteration 20,000 with these arguments of `train_ppo.main`: `iterations=25000, policy_lr=3e-5, kl_coef=0.05, rounds_per_batch=1024, minibatch_size=1024, eval_every=20`. `reference` and `benchmark` were the versions from iterations 10,000 and 20,000.
+
 ## Columns of `training_stats.csv`
 
 Empty cells were not measured in that iteration. The evaluations ran every 10 iterations up to 1,500 and every 20 after that. All scores are points per round, own team minus the other team; `_se` is the standard error.

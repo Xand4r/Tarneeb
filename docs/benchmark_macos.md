@@ -53,7 +53,7 @@ another machine, run the same command there: it writes its own `docs/benchmark_<
   decision) takes 121-224 µs with nn.LSTM but only 20 µs with nn.LSTMCell, with the same weights and the same
   outputs (max difference 5e-7 over 13 steps). The LSTM is most of the network's forward pass, which is most of the
   rollout, so stepping with an LSTMCell in the rollout could make it about twice as fast. Not built in yet.
-- To compare on another machine: copy the project including `models/pretrain_earlystopping3_v2.pt` (the `data/`
+- To compare on another machine: copy the project including `models/pretrained.pt` (the `data/`
   chunks are optional, only for the head-retraining row), run `python -m train.benchmark` from `src/`, then compare
   its `docs/benchmark_<system>.md` with this file: rollout ms per round, the parallel speed-up, ppo_update on the
   GPU (CUDA), and the nn.LSTM / nn.LSTMCell row.

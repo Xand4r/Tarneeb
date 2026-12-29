@@ -132,4 +132,4 @@ def main(model_name, epochs, early_stopping_patience: int | None = None):
 
 
 if __name__ == "__main__":
-    main("overfit_v2", 100, )
+    main("pretrained", 100, early_stopping_patience=3)
