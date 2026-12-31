@@ -10,3 +10,6 @@ __pycache__/
 # generated: bidding datasets (python -m train.pretraining_data_generation) and checkpoints
 data/
 models/
+
+# generated: recorded matches (python src/record_match.py)
+recordings/
