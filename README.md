@@ -1,158 +1,99 @@
 # Tarneeb
 
-A Python engine for Tarneeb, a four-player trick-taking card game, played with the house rules described below. The engine is built so it can later be used to train agents through self-play reinforcement learning.
+A bot for Egyptian Tarneeb that you can sit at a table with. The idea is that it should talk like a human player but learn to play the cards on its own.
 
-## Running
+In Tarneeb the bidding is also a conversation. Besides bids, players use word calls like HELPER or PASS to tell their partner what they hold. A bot that invents its own signals is useless next to a human partner, so the bidding is tied to the meanings people actually use. The card play has no such constraint, and there the bot learned everything through self-play.
 
-```
-python src/play.py
-```
+## How it works
 
-This starts a match to 41 points with four human players taking turns in the terminal. The `agents` folder also contains a `RandomAgent` and a rule-based `HeuristicAgent` (it scores every call when bidding and plays cards by a few simple rules).
+- **Bidding.** A rule-based `HeuristicAgent` encodes what the word calls mean at the table. The network first learns to imitate its calls (behaviour cloning). During the self-play training a KL penalty keeps the calls close to the heuristic, so a human can still read them.
+- **Card play.** Learned from scratch with PPO in self-play. The network gets no list of the cards played earlier in the round, only what a player at the table can see: its hand, the calls, the current trick and the last one. Remembering the rest is part of the game, so the playing head has an LSTM.
+- **Critic.** The value network sees all four hands and every played card. It is only used during training, never when the bot plays.
 
-```
-python src/show_heuristic.py [seed]
-```
+After 25,000 training iterations the bot scores, on duplicate deals and with its best moves:
 
-This deals one round, shows all four hands with their estimated tricks per trump, and lets the `HeuristicAgent` bid it. At every turn it shows the top 5 calls with their probabilities and which one was called. The same seed gives the same deal and the same calls.
-
-The training scripts import from several packages, so run them from `src/` as modules:
-
-```
-cd src
-python -m train.pretraining_data_generation
-python -m train.pretrain_bidding
-python -m train.train_ppo
-python -m train.benchmark
-```
-
-The first three build on each other: the bidding dataset, a network that learns the heuristic's bidding from it (`models/pretrained.pt`), and the self-play training that starts from that network and saves to `models/run1/`. The settings of a run are the arguments of `main` at the end of `train_ppo.py`; `resume_from` continues from a saved checkpoint.
-
-The final bot and the statistics of its whole training are in [results/](results/README.md).
-
-In PyCharm the run button works directly, because `src` is marked as Sources Root.
-
-Requires Python 3.10+. `model/encoding.py` needs NumPy; the network and `pretrain_bidding.py` need PyTorch, and its loss plot and the progress window of `train_ppo.py` need matplotlib.
-
-## Project structure
-
-| Path | Contents |
+| Opponent | Points per round |
 |---|---|
-| `src/tarneeb/cards.py` | `Card`, `Suit`, `Deck` |
-| `src/tarneeb/game.py` | Action encoding, `Observation`, `TarneebRound` (one deal), `TarneebGame` (a full match) |
-| `src/agents/` | one file per agent: `human_agent.py`, `random_agent.py`, `heuristic_agent.py` (`HeuristicAgent` and its scoring values), `rl_agent.py` (`RLAgent`, the network as a player) |
-| `src/model/encoding.py` | Turns an `Observation` into a fixed-size vector for a neural network; `encode_critic()` adds the hidden hands and played cards for the value network; `describe()` shows an encoding in words |
-| `src/model/networks.py` | `TarneebPolicyNet` (calling and playing heads) and `TarneebValueNet` (critic) |
-| `src/train/` | `pretraining_data_generation.py` (bidding dataset from the `HeuristicAgent`), `pretrain_bidding.py` (behaviour cloning), `rollout.py` (self-play data), `ppo.py` (GAE and the PPO update), `evaluate.py` (duplicate deals against the `HeuristicAgent` or an older version, and how the use of the word calls changed), `train_ppo.py` (the training loop), `progress_plot.py` (its live progress window, also saved as `models/<run_name>/progress.png`), `benchmark.py` (how fast a machine trains) |
-| `src/play.py` | Entry point: a match in the terminal |
-| `src/show_heuristic.py` | Shows how the `HeuristicAgent` bids one deal |
-| `docs/encoding.md` | Layout of the encoding and why it looks like this |
-| `docs/benchmark_<system>.md` | Training speed of a machine, written by `train/benchmark.py` |
-| `results/` | The final bot, the training statistics as one CSV file, and what its columns mean |
-| `data/`, `models/` | Generated datasets and saved checkpoints (not in the repository) |
+| `HeuristicAgent` | +2.83 |
+| `HeuristicAgent`, bidding for both sides (card play only) | +1.32 |
+
+More numbers, the training statistics and how to load the bot are in [results/](results/README.md).
+
+## Getting started
+
+Requires Python 3.10+, NumPy, PyTorch and matplotlib. Run everything from `src/` (in PyCharm, mark `src` as Sources Root).
+
+Play against the bot (it takes the other three seats) and record the match to `recordings/`, including the bot's probabilities for every move:
+
+```
+python record_match.py [your seat] [seed]
+```
+
+`play.py` starts a match for four humans in the terminal, and `show_heuristic.py [seed]` shows how the `HeuristicAgent` bids one deal.
+
+Training, in this order:
+
+```
+python -m train.pretraining_data_generation   # bidding dataset from the HeuristicAgent
+python -m train.pretrain_bidding               # behaviour cloning -> models/pretrained.pt
+python -m train.train_ppo                      # self-play PPO, settings in main() at the end of the file
+```
+
+`python -m train.benchmark` measures how fast a machine trains (results in `docs/`).
+
+## Project layout
+
+- `src/tarneeb/`: the game engine (cards, rules, scoring, a full match)
+- `src/agents/`: human, random, heuristic and RL agents
+- `src/model/`: the encoding of an observation and the networks
+- `src/train/`: dataset generation, behaviour cloning, PPO, evaluation
+- `docs/`: the [encoding](docs/encoding.md) and the benchmarks
+- `results/`: the final bot and its training statistics
+
+An agent is anything with `act(observation, legal_actions) -> int`. Every move (card, bid or word call) is one integer, and `legal_actions` only contains what the rules allow at that moment.
 
 ## Rules
 
-### Players and cards
+These are the house rules the engine implements.
 
-- Four players in two fixed partnerships. Partners sit opposite each other: seats 0 and 2 play against seats 1 and 3.
-- A standard 52-card deck, 13 cards per player. Ace is high, 2 is low.
-- Turns go around the table in seat order (0 → 1 → 2 → 3 → 0). The exceptions are the first lap of the bidding after a dakek, asking for a double, and answering a double (see below).
+### Basics
 
-### Dealer
-
-- The player after the dealer is the start player. Without a dakek, they make the first call.
-- After every round that is played out, the dealer passes to the next seat. After a reshuffle (see below) the same dealer deals again.
+Four players, two teams; partners sit opposite each other (seats 0 and 2 against 1 and 3). Each player gets 13 cards, ace high. Turns go in seat order (0, 1, 2, 3). The player after the dealer starts the bidding. The dealer moves on after every round that is played out.
 
 ### Dakek
 
-A dakek is a hand with fewer than 4 high-card points, counting A = 4, K = 3, Q = 2, J = 1.
+A hand with fewer than 4 high-card points (A = 4, K = 3, Q = 2, J = 1) is a dakek. If someone holds one:
 
-If a player holds a dakek:
-
-- The minimum bid becomes 10 Sans.
-- The calling order changes: first the opponent after the dakek player, then the other opponent, then the dakek player's partner, and the dakek player calls last.
-- This order only lasts until the first bid is made. After that, turns follow the normal seat order from the bidder. For example, if the first opponent bids immediately, the dakek player's partner calls next.
-- If several players hold a dakek, all of them are known at the table, but only the first one counting from the player after the dealer changes the rules.
+- The calling order changes: both opponents first, then the dakek player's partner, and the dakek player last. Once someone bids, turns go back to normal seat order from the bidder.
+- Until the first bid, the minimum bid is 10 Sans. The dakek player may bid from 7. After the first bid, any higher bid is fine.
+- If several players hold a dakek, everyone knows it, but only the first one after the dealer changes the rules.
 
 ### Bidding
 
-- A bid is a number of tricks (7–13) plus a strain. Strains from low to high: ♣ Clubs, ♦ Diamonds, ♥ Hearts, ♠ Spades, Sans (no trump).
-- Bids are ranked by number first, then strain: 7♣ < 7♦ < … < 7 Sans < 8♣ < … < 13 Sans. A new bid must be higher than the current highest bid.
-- On every turn a player makes one call: either a higher bid or a word call.
-- The normal word calls are JUSTDAKEK, HELPER, PASS, JUSTINHELPER and JUSTINPASS. They have no effect on the rules; they are signals to the table. A player who made a word call may still bid on a later turn.
-- The other word calls (ASKDOUBLE, YES, NO, DOUBLE, QUADRUPLE and NOQUADRUPLE) are explained under Double and Quadruple.
-- After a bid, the other three players each get one turn, unless one of them bids higher or doubles. If all three make a normal word call, the bidding ends. The player with the highest bid does not get another turn to raise it.
-- When the bidding ends, the highest bid becomes the contract and its strain becomes trump.
-- If nobody bids during the first lap of four calls, the cards are reshuffled and the same dealer deals again. Nobody scores.
+A bid is 7 to 13 tricks plus a strain: ♣ < ♦ < ♥ < ♠ < Sans (no trump). Bids rank by number first, then strain, and every bid must be higher than the last.
+
+On each turn a player either bids or makes a word call. The normal word calls (JUSTDAKEK, HELPER, PASS, JUSTINHELPER, JUSTINPASS) don't change the rules; they are signals. Roughly: HELPER means "I can help", PASS means "I can't help with this", JUSTINHELPER means help in one suit only, JUSTINPASS a very weak hand, and JUSTDAKEK an even weaker one.
+
+After a bid, the other three each get one turn. If none of them bids higher or doubles, the bidding ends and the highest bid becomes the contract. If nobody bids in the first four calls, the cards are reshuffled and the same dealer deals again.
 
 ### Double and Quadruple
 
-- On their turn, a player can call DOUBLE if the other team has the highest bid. Any bid can be doubled, including Sans.
-- Instead of deciding right away, they can first call ASKDOUBLE. Their partner answers YES or NO, and then the asker makes their call. They don't have to follow the answer, but they can't ask again. Asking for a Quadruple is not possible.
-- Asks and answers are heard by everyone. They don't count towards the end of the bidding.
-- After a DOUBLE no more bids can be made. The bidding team can answer, one player after the other: first the player after the doubler, then that player's partner. The doubler's partner gets no turn.
-- Each of them calls QUADRUPLE or NOQUADRUPLE. Bidding ends with a QUADRUPLE or with the second NOQUADRUPLE.
-- Double multiplies the bidding team's points by 2, Quadruple by 4 (see Scoring).
+- A player can call DOUBLE when the other team holds the highest bid. Instead, they can first call ASKDOUBLE; the partner answers YES or NO, then the asker decides. They can only ask once.
+- After a DOUBLE no more bids are allowed. The bidding team answers one after the other with QUADRUPLE or NOQUADRUPLE.
+- Double multiplies the bidding team's points by 2, Quadruple by 4.
 
 ### Play
 
-- The player who made the winning bid leads the first trick.
-- Players must follow the led suit if they can. Otherwise they may play any card; there is no obligation to trump.
-- A trick is won by the highest trump played, or, if no trump was played, by the highest card of the led suit. In a Sans contract there is no trump.
-- The winner of a trick leads the next one. A round has 13 tricks.
+The highest bidder leads the first trick. You must follow suit if you can; otherwise you may play anything, and you don't have to trump. The highest trump wins the trick, or the highest card of the led suit if there is no trump. The winner leads next.
 
-### What every player can see
-
-- Their own hand
-- Which players hold a dakek
-- Every call made during bidding, who made it and in which order, including asks and answers
-- The highest bid, whether it was doubled or quadrupled, and trump
-- The cards in the current trick
-- The last completed trick
-- How many tricks each player has won
-- The match score
-
-Older tricks can't be looked at again. Players may remember them, but the engine does not show them.
+Each player sees their own hand, who holds a dakek, every call, the contract, the current trick, the last finished trick and how many tricks everyone has won. Older tricks can't be looked at again.
 
 ### Scoring
 
-- If the bidding team wins at least as many tricks as it bid, it scores the number of tricks it won. The defenders score nothing.
-- Kaboot: if the bidding team wins all 13 tricks, it scores 26 points if it bid 13, and 16 points for any lower bid. If the defenders win all 13 tricks, it is not a kaboot: they score their 13 tricks as usual.
-- If the bidding team falls short, it loses the number it bid, and the defenders score the tricks they won.
-- After a Double, the bidding team's points count 2x, and after a Quadruple 4x, whether it makes the contract or not. This includes a kaboot. The defenders' points are never multiplied.
-- The first team to reach the match goal wins. The goal is agreed before the match; the basic game is played to 41 points.
+- Contract made: the bidding team scores the tricks it won, the defenders nothing.
+- Contract failed: the bidding team loses what it bid, the defenders score their tricks.
+- Kaboot (all 13 tricks by the bidding team): 26 points if they bid 13, otherwise 16.
+- Double and Quadruple multiply only the bidding team's points, kaboot included.
+- A match usually goes to 41 points.
 
-Examples: a team bids 8 and wins 9 tricks, so it scores +9. A team bids 8 and wins only 6 tricks, so it scores −8 and the defenders score +7. With a Double, the first result becomes +18 and the second one −16, while the defenders still score +7. A team that bids 8 and wins all 13 tricks scores +16 (+32 with a Double); one that bids 13 and wins all 13 scores +26.
-
-## Engine
-
-### Action space
-
-Every move in the game is a single integer:
-
-| Actions | Meaning | Formula |
-|---|---|---|
-| 0–51 | Play a card | `(rank - 2) * 4 + suit` |
-| 52–86 | Bid | `52 + (count - 7) * 5 + strain` |
-| 87–97 | Word call | `87 + call` |
-
-The word calls in order are JUSTDAKEK 87, HELPER 88, PASS 89, JUSTINHELPER 90, JUSTINPASS 91, ASKDOUBLE 92, DOUBLE 93, QUADRUPLE 94, NOQUADRUPLE 95, YES 96 and NO 97.
-
-Suits are numbered Clubs 0, Diamonds 1, Hearts 2, Spades 3, and strains add Sans 4. Bids are numbered in rank order, so a higher bid is always a larger action number.
-
-### Agents
-
-An agent is any object with an `act(observation, legal_actions) -> int` method, such as a random bot, a human at the terminal or a neural network. `TarneebGame.play(agents)` asks `agents[seat]` for that seat's moves. The `Observation` an agent receives contains its own hand plus the public information at the table, so no player can see another player's cards. Seats in it are absolute (0–3), and cards and calls are action numbers. The calls are there twice: per seat in `calls`, and as `(seat, call)` pairs in the order they were made in `call_history`.
-
-`legal_actions` already contains only the moves the rules allow at that moment, for example only YES and NO after an ASKDOUBLE.
-
-The `HeuristicAgent` plays cards by five rules. If its partner is already winning the trick, it plays its lowest card. Otherwise it plays the cheapest card that wins the trick, or its lowest card if none does; side-suit cards count as lower than trumps, so it keeps its trumps. When it leads, it cashes an ace of a side suit (from its shortest suit, where the opponents are least likely to trump it), otherwise it leads the lowest card of its longest side suit. It needs no memory of earlier tricks. On duplicate deals with the same bidding, it wins about 7.6 points per round against random card play. Who is winning a trick is decided by `game.winning_index`, which the engine, the encoding and the `HeuristicAgent` share.
-
-### Rebuilding a round
-
-`TarneebRound.from_state(...)` rebuilds a round from its state, for example to start training from a specific position. Rounds can only be rebuilt between tricks, because the current trick is not passed in. To rebuild a round in the middle of the bidding, also pass `last_call`, `current_player`, `call_counter` and `multiplier`; during play, `multiplier` is needed for the scoring. The last completed trick is not restored yet. The order of the calls is rebuilt by replaying the calls with the turn rules; calls that don't fit the turn order raise a `ValueError`.
-
-### Encoding for a neural network
-
-`encoding.encode(observation)` turns an `Observation` into a vector of 1,374 floats, one token per turn for a network that remembers the earlier turns of the round. The layout, the reasons behind it and `describe()` are documented in [docs/encoding.md](docs/encoding.md).
+Examples: bid 8, win 9 tricks: +9. Bid 8, win 6: −8, and the defenders get +7. With a Double these become +18 and −16, the defenders still +7.
